@@ -1,9 +1,10 @@
 // Sending against a local mail submission server (server/testing/fake-smtp.ts) the way mail hosts run theirs: STARTTLS on
 // a submission port with AUTH only once TLS is up, TLS from the first byte, AUTH LOGIN or PLAIN alone. Made-up names on
 // loopback with a certificate for them; made-up passwords.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { simpleParser } from "mailparser";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { startFakeSmtp, testCertificate, trustTestCertificate, type FakeSmtp, type FakeSmtpOptions } from "../testing/fake-smtp.ts";
@@ -91,7 +92,7 @@ describe.skipIf(!certificate)("an outgoing server, over the wire", () => {
 });
 
 describe.skipIf(!certificate)("connecting, checking and sending through the fake", () => {
-  function setup(smtp: FakeSmtp, socketType: "STARTTLS" | "SSL") {
+  function setup(smtp: FakeSmtp, socketType: "STARTTLS" | "SSL", botCwd?: string) {
     const dataDir = mkdtempSync(join(tmpdir(), "omb-mail-sending-")); dirs.push(dataDir);
     const autoconfig = `<clientConfig><emailProvider id="x">
       <incomingServer type="imap"><hostname>imap.small-shop.example</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username></incomingServer>
@@ -103,7 +104,7 @@ describe.skipIf(!certificate)("connecting, checking and sending through the fake
       // Reading is a stand-in; sending is the real client.
       test: { mailbox: (async () => ({ messages: 1 })) as never, sending: testSending },
     });
-    const host = createEmailHost({ service, dataDir, bot: () => ({ id: "b1", name: "Ada", color: "blue" }), inRoom: () => false, appendMessage: () => {}, markOutside: () => {} });
+    const host = createEmailHost({ service, dataDir, bot: () => ({ id: "b1", name: "Ada", color: "blue", ...(botCwd ? { cwd: botCwd } : {}) }), inRoom: () => false, appendMessage: () => {}, markOutside: () => {} });
     const call = (name: string, args: Record<string, unknown>) => host.handle({ method: "tools/call", params: { name, arguments: args } }, { botId: "b1", threadId: "t1" }, () => {}) as Promise<EmailToolResult>;
     return { service, call };
   }
@@ -117,6 +118,20 @@ describe.skipIf(!certificate)("connecting, checking and sending through the fake
     expect(smtp.received).toHaveLength(1);
     expect(smtp.received[0]).toMatchObject({ from: ADDRESS, to: ["someone@example.net"] });
     expect(smtp.received[0]!.data).toContain(`From: ${ADDRESS}`);
+  }, 30_000);
+
+  it("attaches a file from the bot's project folder as a real MIME attachment", async () => {
+    const smtp = await fake();
+    const files = mkdtempSync(join(tmpdir(), "omb-mail-files-")); dirs.push(files);
+    writeFileSync(join(files, "report.xlsx"), "sheet-bytes");
+    const { service, call } = setup(smtp, "STARTTLS", files);
+    expect(await service.connect({ address: ADDRESS, password: PASSWORD })).toMatchObject({ ok: true, sending: { ok: true } });
+    const sent = await call("EMAIL_SEND_MESSAGE", { to: ["someone@example.net"], subject: "Report", text: "Attached.", attachments: [{ path: "report.xlsx" }] });
+    expect(sent.isError, sent.content[0]?.text).toBeUndefined();
+    const parsed = await simpleParser(smtp.received[0]!.data);
+    expect(parsed.attachments).toHaveLength(1);
+    expect(parsed.attachments[0]).toMatchObject({ filename: "report.xlsx", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    expect(parsed.attachments[0]!.content.toString()).toBe("sheet-bytes");
   }, 30_000);
 
   it("reading that works with sending that doesn't is saved saying why; the outgoing server typed later is checked alone, and a test goes to the address", async () => {

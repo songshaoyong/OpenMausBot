@@ -84,6 +84,26 @@ describe("a turn's Email tools", () => {
     expect(JSON.stringify(rows)).not.toContain("Body");
   });
 
+  it("attaches a file from the bot's project folder and refuses one outside it", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const files = mkdtempSync(join(tmpdir(), "omb-mail-files-")); dirs.push(files);
+    const outside = mkdtempSync(join(tmpdir(), "omb-mail-outside-")); dirs.push(outside);
+    writeFileSync(join(files, "report.xlsx"), "sheet-bytes");
+    writeFileSync(join(outside, "secret.xlsx"), "secret");
+    const { call } = await fixture({ sendMessage: (async (_a: unknown, _g: unknown, input: Record<string, unknown>) => {
+      sent.push(input); return { messageId: "<1@x>", accepted: ["a@b.example"], rejected: [], filed: true };
+    }) as never }, { id: "b1", name: "Ada", color: "blue", cwd: files });
+    const answer = await call("EMAIL_SEND_MESSAGE", { to: ["a@b.example"], subject: "Hi", text: "Body", attachments: [{ path: "report.xlsx" }] });
+    expect(answer.isError).toBeUndefined();
+    expect(sent).toHaveLength(1);
+    const attachments = sent[0]!.attachments as Array<{ filename: string; content: Buffer; contentType: string }>;
+    expect(attachments[0]).toMatchObject({ filename: "report.xlsx", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    expect(attachments[0]!.content.toString()).toBe("sheet-bytes");
+    const refused = await call("EMAIL_SEND_MESSAGE", { to: ["a@b.example"], subject: "Hi", text: "Body", attachments: [{ path: join(outside, "secret.xlsx") }] });
+    expect(refused.isError).toBe(true);
+    expect(sent).toHaveLength(1);
+  });
+
   it("a send the outgoing server refuses for good stops sends until the person fixes it; one that may pass doesn't", async () => {
     const server = { host: "smtp.shop.example", port: 587, secure: false };
     let fault: "password" | "no-answer" = "no-answer";

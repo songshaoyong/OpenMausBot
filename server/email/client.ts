@@ -377,12 +377,18 @@ export async function readMessage(account: EmailAccount, guard: EmailGuard, inpu
 export const MAX_SEND_JSON_BYTES = 900_000;
 export const MAX_INLINE_BYTES = 256 * 1024;
 export const MAX_INLINE_BASE64_CHARS = 4 * Math.ceil(MAX_INLINE_BYTES / 3);
+export const MAX_FILE_ATTACHMENTS = 10;
+export const MAX_FILE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export function checkSendBudget(input: object): void {
-  if (Buffer.byteLength(JSON.stringify(input), "utf8") > MAX_SEND_JSON_BYTES) throw new EmailError("too-big", "Email arguments exceed the 900000-byte UTF-8 JSON budget; shorten text/HTML or reduce images.");
+  const { attachments: _attachments, ...budgeted } = input as { attachments?: unknown };
+  if (Buffer.byteLength(JSON.stringify(budgeted), "utf8") > MAX_SEND_JSON_BYTES) throw new EmailError("too-big", "Email arguments exceed the 900000-byte UTF-8 JSON budget; shorten text/HTML or reduce images.");
 }
 
 export interface InlineImage { cid: string; data_base64: string }
+
+/** A file read from the bot's workspace or a conversation's uploads, ready to hand to nodemailer. */
+export interface FileAttachment { filename: string; content: Buffer; contentType?: string }
 
 export function inlineAttachments(images: InlineImage[] = []) {
   if (!Array.isArray(images) || images.length > 4) throw new EmailError("refused", "At most four inline PNG images are allowed.");
@@ -411,13 +417,29 @@ export function inlineAttachments(images: InlineImage[] = []) {
   });
 }
 
-export interface SendInput { to: string[]; cc?: string[]; bcc?: string[]; subject: string; text: string; html?: string; inline_images?: InlineImage[]; inReplyTo?: string; references?: string }
+/** Validates the files a turn asked to attach; the host reads them from allowed folders first. */
+export function fileAttachments(attachments: FileAttachment[] = []): FileAttachment[] {
+  if (!Array.isArray(attachments) || attachments.length > MAX_FILE_ATTACHMENTS) throw new EmailError("refused", `At most ${MAX_FILE_ATTACHMENTS} file attachments are allowed.`);
+  let total = 0;
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment.filename !== "string" || !attachment.filename || attachment.filename.length > 255 || /[\r\n]/u.test(attachment.filename) || !Buffer.isBuffer(attachment.content)) {
+      throw new EmailError("refused", "Attachments need a safe filename and file contents.");
+    }
+    total += attachment.content.length;
+    if (attachment.content.length > MAX_FILE_ATTACHMENT_BYTES || total > MAX_FILE_ATTACHMENT_BYTES) {
+      throw new EmailError("too-big", `Attachments are limited to ${MAX_FILE_ATTACHMENT_BYTES} bytes together.`);
+    }
+  }
+  return attachments;
+}
+
+export interface SendInput { to: string[]; cc?: string[]; bcc?: string[]; subject: string; text: string; html?: string; inline_images?: InlineImage[]; attachments?: FileAttachment[]; inReplyTo?: string; references?: string }
 
 /** Sends as the mailbox's own address and files a copy in its Sent folder when it has one. */
 export async function sendMessage(account: EmailAccount, guard: EmailGuard, input: SendInput, assertActive?: () => void): Promise<{ messageId: string; accepted: string[]; rejected: string[]; filed: boolean }> {
   assertActive?.();
   checkSendBudget({ ...input, inReplyTo: undefined, references: undefined });
-  const attachments = inlineAttachments(input.inline_images);
+  const attachments = [...inlineAttachments(input.inline_images), ...fileAttachments(input.attachments)];
   const server = account.smtp;
   if (!server) throw new EmailError("refused", `No outgoing server is set for ${account.address}.`);
   const { default: MailComposer } = await import("nodemailer/lib/mail-composer");

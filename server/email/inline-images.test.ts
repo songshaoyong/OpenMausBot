@@ -47,6 +47,16 @@ it("composes alternatives, original PNG CID bytes, recipients and reply headers;
   expect((await sentCopy()).bcc).toMatchObject({ value: [{ address: input.bcc[0] }] });
   expect(result.filed).toBe(true);
 });
+it("composes a file attachment with its filename, content type and bytes", async () => {
+  const content = Buffer.from("sheet-bytes");
+  const result = await sendMessage(account, openGuard, { ...input, attachments: [{ filename: "report.xlsx", content, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }] });
+  const parsed = await simpleParser(fake.raw, { skipImageLinks: true });
+  expect(parsed.attachments).toHaveLength(1);
+  expect(parsed.attachments[0]).toMatchObject({ filename: "report.xlsx", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  expect(parsed.attachments[0]!.content.toString()).toBe("sheet-bytes");
+  expect(result.filed).toBe(true);
+});
+
 it("preserves named blind-copy recipients in a plain-text Sent copy", async () => {
   const result = await sendMessage(account, openGuard, { ...input, bcc: ['"Hidden, Name" <hidden@example.test>', "隐名 <second@example.test>"] });
   expect((await sentCopy()).bcc).toMatchObject({ value: [
@@ -65,12 +75,13 @@ it("keeps old text calls and reports failed filing", async () => {
   expect((await sendMessage(account, openGuard, input)).filed).toBe(false);
   expect((await simpleParser(fake.raw)).text?.trim()).toBe("plain");
 });
-it("rejects unknown inputs, URLs, paths, malformed PNG, duplicate CIDs and size/count excess before transport", () => {
-  for (const extra of [{ path: "/tmp/logo.png" }, { url: "https://example.test/a" }, { raw: "mime" }, { inline_images: [{ ...image, path: "/tmp/a" }] }, { inline_images: [{ cid: "a", data_base64: "https://example.test" }] }, { inline_images: [{ cid: "a", data_base64: Buffer.from("no png").toString("base64") }] }, { inline_images: [image, image] }, { inline_images: Array(5).fill(image) }, { inline_images: [{ ...image, data_base64: "A".repeat(1_398_108) }] }]) {
+it("rejects unknown inputs, URLs, malformed PNG, duplicate CIDs and size/count excess before transport", () => {
+  for (const extra of [{ url: "https://example.test/a" }, { raw: "mime" }, { inline_images: [{ ...image, path: "/tmp/a" }] }, { inline_images: [{ cid: "a", data_base64: "https://example.test" }] }, { inline_images: [{ cid: "a", data_base64: Buffer.from("no png").toString("base64") }] }, { inline_images: [image, image] }, { inline_images: Array(5).fill(image) }, { inline_images: [{ ...image, data_base64: "A".repeat(1_398_108) }] }, { attachments: [{ path: "" }] }, { attachments: [{ path: "a.xlsx", url: "https://example.test/a" }] }, { attachments: Array(11).fill({ path: "a.xlsx" }) }]) {
     expect(emailToolCallProblem("EMAIL_SEND_MESSAGE", { ...input, ...extra })).not.toBeNull();
   }
   expect(emailToolCallProblem("EMAIL_SEND_MESSAGE", input)).toBeNull();
   expect(emailToolCallProblem("EMAIL_SEND_MESSAGE", { ...input, html: "rich", inline_images: [image] })).toBeNull();
+  expect(emailToolCallProblem("EMAIL_SEND_MESSAGE", { ...input, attachments: [{ path: "report.xlsx" }] })).toBeNull();
   expect(() => inlineAttachments([{ ...image, data_base64: "file:///tmp/a" }])).toThrow();
 });
 

@@ -2,7 +2,8 @@
 // mount, the prompt part, the internal MCP handler (per-bot verdict, decision rows, what a read marks) and the Cloud health
 // merge. The tools run here, in the server: the box gets a turn's capability, never the password or a way to a mail server.
 import { readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { EMAIL_MCP_SERVER, EMAIL_READ_TOOL_NAMES, EMAIL_SLUG, type EmailToolName } from "../../shared/email.ts";
 import { connectorAccessDecision, describeConnectorScopes, type ConnectorScopes } from "../../shared/connector-scopes.ts";
@@ -11,9 +12,10 @@ import { connectorRefusalText, connectorScopeRefusalText, evaluateConnectorTools
 import { appendDecision } from "../decision-log.ts";
 import { conversationLanguage, serverLine } from "../server-lines.ts";
 import { boxUploadsDir } from "../bot-box/plan.ts";
+import { workspaceDir } from "../workspace.ts";
 import { harnessMcpTokenEnv } from "../harness-mcp-token.ts";
 import { AGENTS_NODE_FLAG, SPAWNED_PROXIES } from "../proxy-paths.ts";
-import { EmailError, LASTING_SENDING_FAULTS, LIST_MAX, listMailboxes, listMessages, readMessage, searchMessages, sendMessage, SendingError } from "./client.ts";
+import { EmailError, LASTING_SENDING_FAULTS, LIST_MAX, listMailboxes, listMessages, MAX_FILE_ATTACHMENT_BYTES, MAX_FILE_ATTACHMENTS, readMessage, searchMessages, sendMessage, SendingError, type FileAttachment } from "./client.ts";
 import { EMAIL_CANT_SEND_PROMPT, EMAIL_CANT_SEND_TEXT, EMAIL_INSTRUCTIONS, EMAIL_NOT_CONNECTED_TEXT, EMAIL_NOT_SENT_TEXT, EMAIL_PROMPT, EMAIL_TO_CONNECT_PROMPT } from "./instructions.ts";
 import { sendingProblem, type EmailService } from "./service.ts";
 import type { EmailAccount } from "./store.ts";
@@ -26,6 +28,8 @@ export interface EmailBot {
   id: string;
   name: string;
   color?: string;
+  /** Its project folder, when it works in one; the workspace is used otherwise. */
+  cwd?: string;
   composio?: boolean;
   connectorTools?: Record<string, ConnectorToolGrant>;
   connectorScopes?: ConnectorScopes;
@@ -42,6 +46,8 @@ export interface EmailHostDeps {
   markOutside(threadId: string): void;
   /** An organisation's policy can keep this app off. */
   appAllowed?(): boolean;
+  /** Extra folders a turn may attach files from, such as its running Local VM workspace. */
+  attachmentRoots?(botId: string, threadId: string): readonly string[];
   /** Calls back on what the store changes. */
   onChange?(listener: (change: { type: string; threadId?: string; botId?: string }) => void): unknown;
   /** Test seams. */
@@ -69,6 +75,24 @@ export function emailAccess(bot: EmailBot, name: string): Verdict {
   return { ok: true, rule: verdict.legacy ? `scope:${EMAIL_SLUG}` : verdict.rule };
 }
 
+const ATTACHMENT_TYPES: Readonly<Record<string, string>> = {
+  ".csv": "text/csv", ".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".gif": "image/gif", ".htm": "text/html", ".html": "text/html", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
+  ".json": "application/json", ".pdf": "application/pdf", ".png": "image/png", ".txt": "text/plain",
+  ".webp": "image/webp", ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".zip": "application/zip",
+};
+const attachmentType = (path: string) => ATTACHMENT_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream";
+const under = (root: string, path: string) => {
+  const rel = relative(root, path);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+function attachmentName(value: unknown, fallback: string): string {
+  const raw = typeof value === "string" && value.trim() ? value : fallback;
+  const name = basename(raw.replace(/\\/gu, "/")).replace(/[\p{Cc}/]+/gu, "-").trim().slice(0, 180);
+  return name && name !== "." && name !== ".." ? name : "attachment";
+}
+
 export function createEmailHost(deps: EmailHostDeps) {
   const { service } = deps;
   // A message's saved attachments go with the conversation, or the bot, that asked for them.
@@ -84,6 +108,39 @@ export function createEmailHost(deps: EmailHostDeps) {
     }
   });
   const run = { listMailboxes, listMessages, readMessage, searchMessages, sendMessage, ...deps.run };
+  const attachmentFiles = async (bot: EmailBot, threadId: string, entries: unknown): Promise<FileAttachment[]> => {
+    if (!Array.isArray(entries)) throw new EmailError("refused", "Attachments must be an array of file paths.");
+    if (entries.length > MAX_FILE_ATTACHMENTS) throw new EmailError("refused", `At most ${MAX_FILE_ATTACHMENTS} files can be attached.`);
+    const roots = [bot.cwd, workspaceDir(bot.id), boxUploadsDir(deps.dataDir, bot.id, threadId), ...(deps.attachmentRoots?.(bot.id, threadId) ?? [])]
+      .filter((root): root is string => typeof root === "string" && root.length > 0);
+    const files: FileAttachment[] = [];
+    let total = 0;
+    for (const entry of entries) {
+      const path = entry && typeof entry === "object" && typeof (entry as { path?: unknown }).path === "string" ? (entry as { path: string }).path.trim() : "";
+      if (!path || path.includes("\0")) throw new EmailError("refused", "Every attachment needs a file path.");
+      let file: string | null = null;
+      for (const root of roots) {
+        let realRoot: string;
+        try { realRoot = await realpath(root); } catch { continue; }
+        const candidate = resolve(realRoot, path);
+        if (!under(realRoot, candidate)) continue;
+        let realFile: string;
+        try { realFile = await realpath(candidate); } catch { continue; }
+        if (!under(realRoot, realFile)) continue;
+        try { if (!(await stat(realFile)).isFile()) continue; } catch { continue; }
+        file = realFile; break;
+      }
+      if (!file) throw new EmailError("refused", `Attachment ${path} is not a file in your workspace or this chat's uploads.`);
+      const info = await stat(file);
+      if (info.size > MAX_FILE_ATTACHMENT_BYTES) throw new EmailError("too-big", `Attachment ${path} exceeds the ${MAX_FILE_ATTACHMENT_BYTES}-byte limit.`);
+      const content = await readFile(file);
+      total += content.length;
+      if (total > MAX_FILE_ATTACHMENT_BYTES) throw new EmailError("too-big", `Attachments exceed the ${MAX_FILE_ATTACHMENT_BYTES}-byte limit together.`);
+      const wanted = typeof entry === "object" && entry !== null ? (entry as { filename?: unknown }).filename : undefined;
+      files.push({ filename: attachmentName(wanted, basename(file)), content, contentType: attachmentType(file) });
+    }
+    return files;
+  };
   const allowedHere = () => deps.appAllowed?.() ?? true;
   const shown = (bot: EmailBot) => emailAllowedFor(bot) && !serverTurnedOff(bot.toolsOff, "email");
   const mounts = (bot: EmailBot) => allowedHere() && service.mounted() && shown(bot);
@@ -115,7 +172,10 @@ export function createEmailHost(deps: EmailHostDeps) {
           const references = [...ancestors, ...(original.messageId ? [original.messageId] : [])];
           threading = { ...(original.messageId ? { inReplyTo: original.messageId } : {}), ...(references.length ? { references: references.join(" ") } : {}) };
         }
-        return emailText({ account: from, ...await run.sendMessage(mailbox, guard, { to: args.to, subject: args.subject, text: args.text, ...pick(args, ["cc", "bcc", "html", "inline_images"]), ...threading }, assertActive) });
+        const bot = deps.bot(capability.botId);
+        if (!bot) return emailError("This bot no longer exists.");
+        const attachments = args.attachments === undefined ? undefined : await attachmentFiles(bot, capability.threadId, args.attachments);
+        return emailText({ account: from, ...await run.sendMessage(mailbox, guard, { to: args.to, subject: args.subject, text: args.text, ...pick(args, ["cc", "bcc", "html", "inline_images"]), ...(attachments?.length ? { attachments } : {}), ...threading }, assertActive) });
       }
     }
   }
