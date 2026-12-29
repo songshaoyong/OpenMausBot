@@ -41,6 +41,8 @@ import { chromeLauncher } from "../browser/chrome/launcher.ts";
 import { LAUNCHER_SECCOMP_FD, browserLanguage, type LauncherBox } from "../browser/chrome/wrapper.ts";
 import type { HostKind } from "../browser/chrome/flags.ts";
 import { browserEngineKind, browserPaneWanted, cloudDisplayWanted, type BrowserEngineKind } from "../browser/config.ts";
+import { ExtensionBridge } from "../extensions/bridge.ts";
+import { ExtensionEngine, extensionBrowserPrompt, EXTENSION_ENGINE } from "../browser/extension-engine.ts";
 import { parseSocks5Proxy } from "../browser/egress/policy.ts";
 import { ChromeEngine, chromeTarget, LiveRouter, profileKey, RuntimeRouter } from "../browser/engines.ts";
 import { ceilingLines, createBrowserCeiling, killChrome, startCeilingLoop, statmBytes } from "../browser/memory-ceiling.ts";
@@ -99,6 +101,8 @@ export interface BrowserHostDeps {
   lendRefusal?(turn: TurnOwner): LendRefusal | null;
   /** My Cloud's way to the person's own Chrome on the computer that lends it, and which computer that is. */
   lentChrome?: { route(): ChromeRoute | null; lender(): ChromeLender | null };
+  /** The Chrome extension bridge: browserEngine.engine "extension" runs the bots' browsers in the person's Chrome through it. */
+  extensionBridge?: ExtensionBridge;
   /** The engine memory guard, told which browsers each thread's turn starts or holds. */
   /** `selfHosted`: turns wait for room on this server, under its pids limit, and so do its bots' browsers. */
   engineMemory?: { useBrowsers(browsers: EngineBrowsers): void; selfHosted?(): boolean; roomFactor?(): number; reclaimIdle?(): Promise<boolean>; memoryShort?(times?: number): boolean; stopForBrowser?(threadId: string): boolean };
@@ -248,7 +252,8 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   }
   // A tool call that would open Reddit from MausBot Cloud is refused before it reaches the browser. My Chrome is the
   // person's own, outside the egress gate too; on My Cloud a call that can't reach it now says why instead.
-  const browserRuntime = new RuntimeRouter(agentBrowserRuntime, chromeEngine, {
+  const extensionEngine = new ExtensionEngine(deps.extensionBridge ?? new ExtensionBridge());
+  const browserRuntime = new RuntimeRouter(agentBrowserRuntime, chromeEngine, { extension: extensionEngine,
     refusal: (session, spec, params) => (cloudBrowser?.attached(session) ? localSchemeRefusal(params) ?? browserEgress.callRefusal(params)
       : attachesToChrome(spec.env) ? null : browserEgress.callRefusal(params)),
     // The opt-in engine's browsers wait for the server's room here; agent-browser's wait in browserRoom above. The
@@ -557,6 +562,20 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   function onChrome(profile: string | undefined): boolean {
     return browserEngineKind(cfg) === "chrome" && !usesMyChrome(browserProfileIdOf(profile));
   }
+  /** A connected Chrome extension runs the bot's browser in the person's Chrome, ahead of any other engine, so a bot
+   * asked to work on the tab the person granted uses that real tab; "extension" stays strict and never falls back. */
+  function onExtension(profile: string | undefined): boolean {
+    if (usesMyChrome(browserProfileIdOf(profile))) return false;
+    if (browserEngineKind(cfg) === "extension") return true;
+    return extensionReady();
+  }
+  function extensionReady(): boolean {
+    return extensionEngine.available();
+  }
+  function extensionSpec(botId: string, profile: string | undefined, audience: Audience): { session: string; spec: { command: string; args: string[]; env: Record<string, string> } } {
+    const suffix = noted(audience);
+    return { session: sessionFor(botId, profile, suffix), spec: { command: EXTENSION_ENGINE, args: [], env: {} } };
+  }
   function chromeSpec(botId: string, profile: string | undefined, audience: Audience): { session: string; spec: ReturnType<ChromeEngine["spec"]> } {
     const suffix = noted(audience);
     const session = sessionFor(botId, profile, suffix);
@@ -588,8 +607,9 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     },
     log: (line) => console.warn(line),
   }));
-  /** Chrome for the new engine, the installed agent-browser otherwise. */
+  /** Chrome for the new engine, the paired extension for its mode, the installed agent-browser otherwise. */
   function browserReady(profile: string | undefined): boolean {
+    if (onExtension(profile)) return extensionReady();
     return onChrome(profile) ? chromeEngine.summary().kind === "engine" : browserEngineStatus().kind === "ready";
   }
   function turnIntegration(botId: string, session: string, turn: { threadId: string; generation: string }) {
@@ -606,6 +626,12 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     const profileTarget = profile && profile !== "guest" ? browserProfilePartitionTarget(cfg, profile) : null;
     const partitionId = profile === "guest" ? "guest" : (profileTarget?.partitionId ?? "");
     const browserProfileId = profileTarget?.profileId ?? profile;
+    if (onExtension(profile)) {
+      if (!extensionReady()) return null;
+      const { session, spec } = extensionSpec(botId, profile, audience);
+      usedBrowserSessions.set(session, spec);
+      return { profile: partitionId, session, spec, integration: turn ? turnIntegration(botId, session, turn) : spec };
+    }
     if (onChrome(profile)) {
       const { session, spec } = chromeSpec(botId, profile, audience);
       usedBrowserSessions.set(session, spec);
@@ -636,6 +662,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   }
   /** A bot's browser as it runs or would run now, without preparing it; null while its engine is not installed. */
   async function currentBrowserSpec(botId: string, profile: string | undefined, audience: Audience = "team"): Promise<{ session: string; spec: Spec } | null> {
+    if (onExtension(profile)) return extensionReady() ? extensionSpec(botId, profile, audience) : null;
     if (onChrome(profile)) return chromeSpec(botId, profile, audience);
     const engine = browserEngineStatus();
     if (engine.kind !== "ready") return null;
@@ -656,14 +683,17 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     return { engine: (args) => inRunningBrowser(spec.command, env, args), ...relayInput(spec, session) };
   }
   function browserSystemPrompt(profile: string | undefined): string {
+    if (onExtension(profile)) return extensionBrowserPrompt(extensionEngine.connection()?.tabs ?? []);
     return onChrome(profile) ? CHROME_BROWSER_SYSTEM_PROMPT : BUILT_IN_BROWSER_SYSTEM_PROMPT;
   }
   /** The signed-in sites list reads agent-browser's saved state, which My Chrome and the new browser do not keep. */
   function signedInSitesRefusal(profile: string | undefined): string | null {
+    if (onExtension(profile)) return "This browser runs in Chrome through the MausBot extension. Sign in and out of sites in Chrome.";
     if (usesMyChrome(profile)) return "This profile uses your own Chrome. Sign in and out of sites there.";
     return onChrome(profile) ? "The new browser does not list signed-in sites yet. Sign out in the browser itself, or turn off New browser in Settings." : null;
   }
   async function closeBrowser(session: string, spec: Spec): Promise<boolean> {
+    if (spec.command === EXTENSION_ENGINE) return true;
     if (!chromeTarget(session, spec)) return closeBrowserSession(spec.command, browserRuntimeEnv({ ...spec.env, AGENT_BROWSER_SESSION: session }));
     await chromeEngine.service.close(session);
     return true;
@@ -682,6 +712,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     chromeEngine.start({ inUse: browserEngineKind(cfg) === "chrome", prepare: builtInBrowserEnabled(cfg) });
   }
   function browserRunning(session: string, spec: Spec | undefined): boolean {
+    if (spec?.command === EXTENSION_ENGINE) return extensionReady();
     if (chromeTarget(session, spec)) return chromeEngine.service.runs(session);
     return existsSync(browserDaemonFile(browserRuntimeEnv({ ...spec?.env, AGENT_BROWSER_SESSION: session }), ".pid"));
   }
@@ -864,6 +895,15 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   function engineSummary<T extends { kind: "engine" | "unavailable"; myChrome: boolean }>(agentBrowser: T): (T | (ReturnType<ChromeEngine["summary"]> & { myChrome: boolean })) & { engine: BrowserEngineKind; pane?: true; cookieImport?: true; noChrome?: true; serverSites?: boolean; proxyConfigured?: boolean; proxySaved?: boolean } {
     const serverSites = sitesSwitch ? { serverSites: cfg.browserEngine?.egress?.localNetwork === true } : {};
     const engine = browserEngineKind(cfg);
+    if (engine === "extension") {
+      const ready = extensionReady();
+      return {
+        ...(ready ? { kind: "engine" as const, version: "chrome-extension", chrome: "Chrome 扩展" }
+          : { kind: "unavailable" as const, reason: "Chrome 扩展未连接：在 Chrome 中打开 MausBot 侧边栏并配对。", chrome: "Chrome 扩展" }),
+        myChrome: agentBrowser.myChrome,
+        engine,
+      };
+    }
     const proxyValue = cfg.browserEngine?.egress?.proxy;
     const proxySaved = typeof proxyValue === "string" && proxyValue.trim().length > 0;
     const proxyConfigured = builtInBrowserEnabled(cfg) && !hostedServer && parseSocks5Proxy(proxyValue) !== null;

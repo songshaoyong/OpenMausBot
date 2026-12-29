@@ -19,12 +19,16 @@ const MIME: Record<string, string> = {
 /** Never framed (a hidden frame could act on a pair or sign-in page unseen), and no Referer. */
 const PAGE_HEADERS = { "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "referrer-policy": "no-referrer" } as const;
 
+/** The embedded side panel (`?surface=chrome_extension`) may be framed only by Chrome extensions, never by a page. */
+const EXTENSION_FRAME_HEADERS = { "content-security-policy": "frame-ancestors 'self' chrome-extension:", "referrer-policy": "no-referrer" } as const;
+
 /** Pages with an entry of their own: the app, and the desktop window's rail of places. */
 const PAGES: Record<string, string> = { "/": "/index.html", "/rail": "/rail.html" };
 
 /** Public by design: the same bundle anyone can download, with no secrets, and /pair must load before a session exists. */
-export function serveStatic(res: ServerResponse, path: string, staticDir: string | null): boolean {
+export function serveStatic(res: ServerResponse, path: string, staticDir: string | null, options: { extensionFrame?: boolean } = {}): boolean {
   if (!staticDir) return false;
+  const headers = options.extensionFrame ? EXTENSION_FRAME_HEADERS : PAGE_HEADERS;
   const safe = PAGES[path] ?? path.replace(/\.\./g, "");
   const file = join(staticDir, safe);
   try {
@@ -32,14 +36,14 @@ export function serveStatic(res: ServerResponse, path: string, staticDir: string
     const type = MIME[extname(file)] ?? "application/octet-stream";
     // Vite content-hashes every file under /assets/, so those URLs are immutable while public/ has no assets/ dir.
     const cache = type === "text/html" ? "no-cache" : safe.startsWith("/assets/") ? "public, max-age=31536000, immutable" : null;
-    res.writeHead(200, { "content-type": type, ...(type === "text/html" ? PAGE_HEADERS : {}), ...(cache ? { "cache-control": cache } : {}) });
+    res.writeHead(200, { "content-type": type, ...(type === "text/html" ? headers : {}), ...(cache ? { "cache-control": cache } : {}) });
     res.end(data);
     return true;
   } catch {
       // SPA fallback, never immutable: a missing chunk answered with the page must not stay cached under the chunk's URL.
     try {
       const data = readFileSync(join(staticDir, "index.html"));
-      res.writeHead(200, { "content-type": "text/html", "cache-control": "no-cache", ...PAGE_HEADERS });
+      res.writeHead(200, { "content-type": "text/html", "cache-control": "no-cache", ...headers });
       res.end(data);
       return true;
     } catch {

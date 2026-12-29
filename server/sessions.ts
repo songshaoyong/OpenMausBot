@@ -506,6 +506,40 @@ export class SessionRegistry {
     return result;
   }
 
+  /**
+   * Issues a device session for the Chrome extension from an already signed-in browser session. The caller has
+   * proved possession of `sourceSessionId`'s cookie token; the new session keeps the same scopes and team claims
+   * but is a normal bearer session, so the extension can use it for API calls and its WebSocket link.
+   */
+  issueExtensionSession(input: { sourceSessionId: string; label?: string }): { token: string; session: PublicSession } | null {
+    this.prune();
+    const source = this.sessions.find((candidate) => candidate.id === input.sourceSessionId);
+    if (!source || source.expiresAt <= this.now() || this.personal(source.scopes) || source.moveIn) return null;
+    const now = this.now();
+    const token = `omb_sess_${randomBytes(32).toString("base64url")}`;
+    const record: SessionRecord = {
+      id: randomUUID(),
+      tokenHash: sha256(token),
+      label: (deviceLabel(input.label ?? "") || "Chrome extension").slice(0, 80),
+      scopes: [...source.scopes],
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: now + Math.min(SESSION_TTL_MS, SESSION_MAX_AGE_MS),
+      ...(source.userId ? { userId: source.userId } : {}),
+      ...(source.email ? { email: source.email } : {}),
+      ...(source.membershipAuthority ? { membershipAuthority: source.membershipAuthority } : {}),
+      ...(source.teamRole ? { teamRole: source.teamRole } : {}),
+      ...(source.memberCheckedAt !== undefined ? { memberCheckedAt: source.memberCheckedAt } : {}),
+      ...(source.vouchedAt !== undefined ? { vouchedAt: source.vouchedAt } : {}),
+      ...(source.owner ? { owner: source.owner } : {}),
+    };
+    this.sessions.push(record);
+    this.lastSeenWrites.set(record.id, now);
+    this.persist();
+    for (const listener of this.onIssued) listener(record);
+    return { token, session: publicSession(record) };
+  }
+
   /** The Admin vouched for a member just now: the sessions their own codes opened (their phones) live on another hour.
    * One whose role changed since is left to end. */
   private memberChecked(member: TeamMember, now: number): void {

@@ -225,7 +225,7 @@ export interface BrowserEngineSummary {
   /** On My Cloud with no computer lending Chrome: it can be lent from the desktop app. */
   myChromeLendable?: true;
   /** browserEngine.engine: "chrome" when the bots' browsers run on OpenMausBot's own Chrome driver. */
-  engine?: "agent-browser" | "chrome";
+  engine?: "agent-browser" | "chrome" | "extension";
   /** The desktop app shows the Chrome engine's browsers as panes the person uses directly (browserEngine.surface "pane"). */
   pane?: true;
   /** browserEngine.cloudDisplay is on and this server can run it: the panel shows the browser's window as a remote

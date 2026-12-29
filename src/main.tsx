@@ -21,8 +21,10 @@ import { endedBeforeReload, forgetEndedSession } from "./lib/session-ended";
 import { signInGateShown } from "./lib/sign-in-gate";
 import { startDesktopLaunchMarks } from "./lib/launch-marks";
 import { serverFetch } from "./lib/relay-server";
+import { installExtensionAuth } from "./lib/extension-link";
 import "./styles.css";
 
+installExtensionAuth();
 // Before first paint; settleInterfaceMode must run before applySkin writes omb-skin.
 settleInterfaceMode();
 applySkinChoice(readSkinChoice());

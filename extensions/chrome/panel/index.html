@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MausBot</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <main class="panel">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo" aria-hidden="true">M</span>
+          <span class="name">MausBot</span>
+        </div>
+        <div class="status" id="status">
+          <span class="dot" id="status-dot" data-tone="idle"></span>
+          <span class="status-text" id="status-text">正在启动…</span>
+        </div>
+        <button class="icon-button" id="menu-toggle" type="button" aria-label="更多" aria-haspopup="menu" aria-expanded="false">⋯</button>
+        <div class="menu" id="menu" role="menu" hidden>
+          <button type="button" role="menuitem" data-action="open">在标签页中打开 OpenMausBot</button>
+          <button type="button" role="menuitem" data-action="reconnect">重新连接</button>
+          <button type="button" role="menuitem" data-action="unpair">退出配对</button>
+        </div>
+      </header>
+
+      <section class="onboarding" id="onboarding" hidden>
+        <div class="welcome">
+          <span class="welcome-mark" aria-hidden="true">M</span>
+          <h1>连接你的 OpenMausBot</h1>
+          <p class="lede">在浏览器里登录 OpenMausBot 网页后，点一下扩展就能直接使用，不用再登录或输入配对码。</p>
+        </div>
+        <div class="auto-connect" id="auto-connect">
+          <div class="auto-status">
+            <span class="spinner" id="auto-spinner" aria-hidden="true"></span>
+            <span id="auto-title">正在查找已登录的 OpenMausBot…</span>
+          </div>
+          <p class="auto-body" id="auto-body">请先在浏览器里打开并登录 OpenMausBot 网页。</p>
+          <div class="auto-actions">
+            <button class="primary" id="auto-retry" type="button" hidden>重试</button>
+            <button class="link-button" id="manual-toggle" type="button">手动配对</button>
+          </div>
+        </div>
+        <form class="pair-form" id="pair-form" novalidate hidden>
+          <label class="field">
+            <span>OpenMausBot 地址</span>
+            <input id="server-url" name="server-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:5199" />
+          </label>
+          <label class="field">
+            <span>配对码</span>
+            <input id="pair-code" name="pair-code" type="text" autocomplete="off" spellcheck="false" placeholder="例如 ABCD-EFGH-JKLM" />
+          </label>
+          <p class="form-error" id="pair-error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button class="primary" id="pair-button" type="submit">配对</button>
+            <button class="link-button" id="manual-back" type="button">自动查找</button>
+          </div>
+          <p class="hint">配对码在 OpenMausBot 的 <strong>设置 → 设备</strong> 中生成。使用开发者模式（5199 端口）时地址保持默认；使用打包版或自托管时填 OpenMausBot 的访问地址。</p>
+        </form>
+      </section>
+
+      <section class="stage" id="stage" hidden>
+        <iframe id="omb-frame" class="panel-frame" title="OpenMausBot" allow="microphone; clipboard-read; clipboard-write; publickey-credentials-get; publickey-credentials-create"></iframe>
+        <div class="frame-loading" id="frame-loading">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="frame-loading-text">正在打开 MausBot…</span>
+        </div>
+      </section>
+
+      <footer class="tabbar" id="tabbar" hidden>
+        <img class="favicon" id="tab-favicon" alt="" width="16" height="16" hidden />
+        <span class="tab-title" id="tab-title"></span>
+        <button class="grant" id="grant-button" type="button"></button>
+      </footer>
+      <div class="toast" id="toast" role="alert" hidden></div>
+    </main>
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>

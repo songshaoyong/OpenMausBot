@@ -318,6 +318,8 @@ export const CLIENT_ALLOW: ReadonlyArray<{ methods: readonly string[]; path: Reg
   // the update check only reads a version
   { methods: ["GET"], path: /^\/api\/updates\/check$/ },
   { methods: ["POST"], path: /^\/api\/auth\/stream-ticket$/ },
+  { methods: ["POST"], path: /^\/api\/extension\/session$/ },
+  { methods: ["POST"], path: /^\/api\/extension\/session$/ },
   { methods: ["POST"], path: /^\/api\/auth\/logout$/ },
   // A Team Cloud member's own themes: the route answers each person with theirs alone, and a limited session elsewhere with none.
   { methods: ["GET", "PUT", "PATCH", "POST", "DELETE"], path: /^\/api\/themes(?:\/[a-z0-9-]+(?:\/(?:duplicate|export))?)?$/ },
@@ -614,6 +616,10 @@ export interface ResolveOptions {
   sessions: SessionRegistry;
   cookieName: string;
   streamPath: string;
+  /** One-time stream tickets are accepted on these paths too (the Chrome extension's upgrade). */
+  ticketPaths?: readonly string[];
+  /** A browser session's cookie token is accepted as a bearer credential on these paths only (the extension exchange). */
+  cookieOnlyBearerPaths?: readonly string[];
   url: URL;
   /** Desktop capability over Electron's private child port: with it, every public loopback mutation must come through the desktop's web session. */
   loopbackMutationToken?: string;
@@ -676,7 +682,7 @@ export function resolveRequestAuth(req: IncomingMessage, options: ResolveOptions
   // A presented session credential wins over the loopback rule.
   const bearer = bearerToken(req.headers.authorization);
   const cookie = parseCookies(headerValue(req.headers.cookie)).get(options.cookieName);
-  const ticket = path === options.streamPath ? options.url.searchParams.get("ticket") : null;
+  const ticket = path === options.streamPath || options.ticketPaths?.includes(path) ? options.url.searchParams.get("ticket") : null;
   let session: SessionRecord | null = null;
   let via: "bearer" | "cookie" | "ticket" | null = null;
   if (bearer?.startsWith("omb_sess_")) {
@@ -692,8 +698,8 @@ export function resolveRequestAuth(req: IncomingMessage, options: ResolveOptions
 
   if (session && via) {
     if (via === "cookie" && !isSameOrigin(req)) return deny(403, "forbidden: cross-origin request");
-    // A browser sign-in's session is its cookie, never a bearer token.
-    if (via === "bearer" && session.cookieOnly) return deny(401, "unauthorized: this session belongs to a browser; sign in with a pairing code");
+    // A browser sign-in's session is its cookie, never a bearer token, except to exchange it for the Chrome extension's own session.
+    if (via === "bearer" && session.cookieOnly && !options.cookieOnlyBearerPaths?.includes(path)) return deny(401, "unauthorized: this session belongs to a browser; sign in with a pairing code");
     if (via === "cookie" && session.cookieOnly && (!["GET", "HEAD", "OPTIONS"].includes(method) || mutatingPublicRoute(method, path)) &&
       !provesSameOrigin(req)) {
       return deny(403, "forbidden: this browser's session makes changes only from its own page");

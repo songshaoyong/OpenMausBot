@@ -13,13 +13,13 @@ mkdirSync(join(dir, "assets"));
 writeFileSync(join(dir, "assets", "rail-1a2b.js"), "js");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function get(path: string, staticDir: string = dir) {
+function get(path: string, staticDir: string = dir, options: { extensionFrame?: boolean } = {}) {
   const answer: { status?: number; headers: Record<string, string>; body?: string } = { headers: {} };
   const res = {
     writeHead(status: number, headers: Record<string, string>) { answer.status = status; answer.headers = headers; return res; },
     end(data: Buffer) { answer.body = String(data); },
   } as unknown as ServerResponse;
-  return { served: serveStatic(res, path, staticDir), ...answer };
+  return { served: serveStatic(res, path, staticDir, options), ...answer };
 }
 
 describe("serveStatic", () => {
@@ -27,6 +27,17 @@ describe("serveStatic", () => {
     const rail = get("/rail");
     expect(rail.body).toBe("rail");
     expect(rail.headers).toMatchObject({ "content-type": "text/html", "cache-control": "no-cache", "x-frame-options": "DENY" });
+  });
+
+  it("lets only Chrome extensions frame the side-panel surface, never a web page", () => {
+    const framed = get("/", dir, { extensionFrame: true });
+    expect(framed.headers["content-security-policy"]).toBe("frame-ancestors 'self' chrome-extension:");
+    expect(framed.headers["x-frame-options"]).toBeUndefined();
+    expect(framed.headers["referrer-policy"]).toBe("no-referrer");
+
+    const normal = get("/");
+    expect(normal.headers["content-security-policy"]).toBe("frame-ancestors 'none'");
+    expect(normal.headers["x-frame-options"]).toBe("DENY");
   });
 
   it("answers the app's paths with the app, and keeps hashed assets for good", () => {

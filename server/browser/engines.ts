@@ -9,6 +9,8 @@ import type { BrowserRuntime, BrowserSpawnSpec } from "../browser-runtime.ts";
 import type { StepContext } from "../browser-steps.ts";
 import type { FillLoginDeps } from "../login-fill.ts";
 import { LocalBackend, type Backend } from "./backends.ts";
+import { ExtensionBridge } from "../extensions/bridge.ts";
+import { ExtensionEngine, EXTENSION_ENGINE } from "./extension-engine.ts";
 import { sandboxDisabled } from "./chrome/host-setup.ts";
 import type { HostKind } from "./chrome/flags.ts";
 import { ChromeLauncher } from "./chrome/launcher.ts";
@@ -38,6 +40,10 @@ export function chromeTarget(session: string, spec: { command: string; args?: re
   return key ? { session, key } : null;
 }
 
+export function extensionTarget(spec: { command: string } | undefined): boolean {
+  return spec?.command === EXTENSION_ENGINE;
+}
+
 /** The profile a bot's browser is on the new engine: its own, a shared one, or a temporary one. */
 export function profileKey(botId: string, session: string, profile: { guest: boolean; partitionId: string | null }): string {
   if (profile.guest) return `temp:${session}`;
@@ -45,6 +51,11 @@ export function profileKey(botId: string, session: string, profile: { guest: boo
 }
 
 const MAX_RUNNING: Record<HostKind, number> = { desktop: 6, server: 4, container: 2 };
+
+/** A runtime built without the host's bridge still answers extension calls as disconnected. */
+function noExtensionBridge(): ExtensionBridge {
+  return new ExtensionBridge();
+}
 const SWEEP_MS = 60_000;
 
 export interface ChromeEngineOptions {
@@ -258,6 +269,8 @@ export interface RuntimeRouterOptions {
   afterCall?(session: string, spec: BrowserSpawnSpec, result: unknown): unknown;
   /** Where a page action that failed is counted; the server's own log when unset. */
   inputLog?: BrowserInputLog;
+  /** The Chrome extension bridge, when this host can drive the person's Chrome through the extension. */
+  extension?: ExtensionEngine;
   /** A tool call that failed or threw, awaited before its answer: the session's host may check where its browser runs. */
   failedCall?(session: string, spec: BrowserSpawnSpec): Promise<void>;
 }
@@ -281,12 +294,14 @@ export class RuntimeRouter {
   readonly #afterCall: RuntimeRouterOptions["afterCall"];
   readonly #log: BrowserInputLog;
   readonly #failedCall: RuntimeRouterOptions["failedCall"];
+  readonly #extension: ExtensionEngine;
 
   constructor(old: BrowserRuntime, chrome: ChromeEngine, options: RuntimeRouterOptions = {}) {
     this.#failedCall = options.failedCall;
     this.#log = options.inputLog ?? browserInputLog;
     this.#old = old;
     this.#chrome = chrome;
+    this.#extension = options.extension ?? new ExtensionEngine(noExtensionBridge());
     this.#refusal = options.refusal;
     this.#room = options.room;
     this.#afterClaim = options.afterClaim;
@@ -296,6 +311,7 @@ export class RuntimeRouter {
 
   async agentRpc(session: string, spec: BrowserSpawnSpec, method: "tools/list" | "tools/call", params: unknown, beforeDispatch?: () => void, ctx?: StepContext): Promise<unknown> {
     const target = chromeTarget(session, spec);
+    const extension = extensionTarget(spec);
     const action = method === "tools/call" ? pageAction((params as { name?: unknown } | null)?.name) : null;
     const failed = (reason: BotReason) => {
       if (action) this.#log.record({ who: "bot", reason, what: action, engine: target ? "chrome" : "agent-browser", transport: "tools", session });
@@ -316,7 +332,8 @@ export class RuntimeRouter {
     } : beforeDispatch;
     let result: unknown;
     try {
-      result = await (target ? this.#chrome.service.agentRpc(target, method, params, dispatch) : this.#old.agentRpc(session, spec, method, params, dispatch, ctx));
+      result = await (extension ? this.#extension.agentRpc(session, spec, method, params, dispatch)
+        : target ? this.#chrome.service.agentRpc(target, method, params, dispatch) : this.#old.agentRpc(session, spec, method, params, dispatch, ctx));
     } catch (error) {
       if (error instanceof ClaimRefused) return refuse(error.message);
       const reason = botReason(error instanceof Error ? error.message : "");
@@ -334,48 +351,52 @@ export class RuntimeRouter {
   }
 
   previewFrame<T>(session: string, capture: () => Promise<T>, spec: { command: string; args?: readonly string[] }): Promise<T | { png: string; format: "jpeg" }> {
+    if (extensionTarget(spec)) return this.#extension.previewFrame(session, capture);
     return chromeTarget(session, spec) ? this.#chrome.service.previewFrame(session) : this.#old.previewFrame(session, capture);
   }
 
   withSecretInput<T extends { ok: boolean; text: string; held?: { url: string; ms: number } }>(session: string, spec: Spec, fn: () => Promise<T>, ctx?: StepContext): Promise<T> {
     const target = chromeTarget(session, spec);
+    if (extensionTarget(spec)) return this.#extension.withSecretInput(session, spec, fn);
     return target ? this.#chrome.service.withSecretInput(target, fn) : this.#old.withSecretInput(session, spec, fn, ctx);
   }
 
   heldBy(session: string): string | null {
-    return this.#chrome.service.heldBy(session) ?? this.#old.heldBy(session);
+    return this.#extension.heldBy(session) ?? this.#chrome.service.heldBy(session) ?? this.#old.heldBy(session);
   }
 
   working(session: string): boolean {
-    return this.#chrome.service.working(session) || this.#old.working(session);
+    return this.#extension.working(session) || this.#chrome.service.working(session) || this.#old.working(session);
   }
 
   interrupted(session: string): boolean {
-    return this.#chrome.service.interrupted(session) || this.#old.interrupted(session);
+    return this.#extension.interrupted(session) || this.#chrome.service.interrupted(session) || this.#old.interrupted(session);
   }
 
   interruptedCount(): number {
-    return this.#chrome.service.interruptedCount() + this.#old.interruptedCount();
+    return this.#extension.interruptedCount() + this.#chrome.service.interruptedCount() + this.#old.interruptedCount();
   }
 
   /** The new engine closes its own idle browsers. */
   closeIfIdle(session: string, idleMs: number, spec?: Spec & { args?: readonly string[] }): Promise<boolean> {
+    if (extensionTarget(spec)) return Promise.resolve(false);
     if (chromeTarget(session, spec)) return Promise.resolve(false);
     return this.#old.closeIfIdle(session, idleMs, spec ? { command: spec.command, args: spec.args ?? [], env: spec.env } : undefined);
   }
 
   /** Closes a session's browser now unless a call, an agent or a person is using it. */
   closeUnused(session: string, spec: Spec & { args?: readonly string[] }): Promise<boolean> {
+    if (extensionTarget(spec)) return this.#extension.closeUnused(session, spec);
     if (chromeTarget(session, spec)) return this.#chrome.service.closeUnused(session);
     return this.#old.closeIfIdle(session, 1, { command: spec.command, args: spec.args ?? [], env: spec.env });
   }
 
   async close(session: string): Promise<void> {
-    await Promise.all([this.#chrome.service.close(session), this.#old.close(session)]);
+    await Promise.all([this.#extension.close(session), this.#chrome.service.close(session), this.#old.close(session)]);
   }
 
   async closeAll(): Promise<void> {
-    await Promise.all([this.#chrome.close(), this.#old.closeAll()]);
+    await Promise.all([this.#extension.closeAll(), this.#chrome.close(), this.#old.closeAll()]);
   }
 }
 

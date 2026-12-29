@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BUILT_IN_BROWSER_SYSTEM_PROMPT, browserEngineStatus, clearBrowserSessionState, closeBrowserSession, runningBrowserSessionNames } from "../browser-engine.ts";
 import { CHROME_BROWSER_SYSTEM_PROMPT } from "../browser/prompt.ts";
+import { extensionBrowserPrompt } from "../browser/extension-engine.ts";
+import { ExtensionBridge } from "../extensions/bridge.ts";
 import { LocalBackend } from "../browser/backends.ts";
 import { FakeBackend } from "../browser/testing/fake-chrome.ts";
 import { TOOL_LIST } from "../browser/tools.ts";
@@ -45,10 +47,10 @@ afterEach(async () => { await Promise.all(hosts.splice(0).map((host) => host.bro
 
 const turn = { threadId: "thread-1", generation: "gen-1" };
 
-function setup(engine: "chrome" | "agent-browser" | undefined, { cloudHome = false, server = false, hosted = false, device, lendRefusal, holder, audienceOf, bots: botIds = ["scout"], browserBox, lentChrome, turnResources, browsersAtOnce }: {
+function setup(engine: "chrome" | "agent-browser" | "extension" | undefined, { cloudHome = false, server = false, hosted = false, device, lendRefusal, holder, audienceOf, bots: botIds = ["scout"], browserBox, lentChrome, turnResources, browsersAtOnce, extensionBridge }: {
   cloudHome?: boolean; server?: boolean; hosted?: boolean; device?: BrowserHostDeps["device"]; lendRefusal?: BrowserHostDeps["lendRefusal"]; holder?: (resource: string) => TurnOwner | undefined;
   audienceOf?: BrowserHostDeps["audienceOf"]; bots?: string[]; browserBox?: BrowserHostDeps["browserBox"];
-  lentChrome?: BrowserHostDeps["lentChrome"]; turnResources?: BrowserHostDeps["turnResources"]; browsersAtOnce?: BrowserHostDeps["browsersAtOnce"];
+  lentChrome?: BrowserHostDeps["lentChrome"]; turnResources?: BrowserHostDeps["turnResources"]; browsersAtOnce?: BrowserHostDeps["browsersAtOnce"]; extensionBridge?: BrowserHostDeps["extensionBridge"];
 } = {}) {
   const cfg = {
     features: { browser: true },
@@ -76,6 +78,7 @@ function setup(engine: "chrome" | "agent-browser" | undefined, { cloudHome = fal
     browserBox,
     lentChrome,
     browsersAtOnce,
+    extensionBridge,
   });
   hosts.push(host);
   return { cfg, host, minted, bots };
@@ -854,5 +857,68 @@ describe("a Team Cloud's boxed browsers and the files a turn uploads", () => {
     const plain = setup(undefined, { cloudHome: true }).host;
     expect(await plain.uploadPaths([{ file, name: null }], session, { command: "agent-browser", env: {} }), "unboxed, the file is given as it is").toEqual([file]);
     rmSync(work, { recursive: true, force: true });
+  });
+});
+
+describe("the bots' browser host with browserEngine.engine set to extension", () => {
+  function connectedBridge() {
+    const bridge = new ExtensionBridge();
+    const sent: Array<{ id: number; type: string }> = [];
+    let connection: ReturnType<ExtensionBridge["attach"]> | null = null;
+    const socket = {
+      send: (text: string) => {
+        const message = JSON.parse(text) as { id?: number; type: string };
+        if (message.type === "ping" || message.id === undefined) return;
+        sent.push(message as { id: number; type: string });
+        queueMicrotask(() => {
+          if (connection) bridge.receive(connection, JSON.stringify({ type: "result", id: message.id, result: message.type === "cdp" ? { result: { type: "string", value: "complete" } } : {} }));
+        });
+      },
+      close: () => {},
+    };
+    connection = bridge.attach("session-1", socket);
+    bridge.receive(connection, JSON.stringify({ type: "hello", protocol: 1, browser: { product: "Chrome", version: "144.0" }, tabs: [{ tabId: 5, windowId: 1, title: "Example", url: "https://example.com/", active: true }] }));
+    return { bridge, sent };
+  }
+
+  it("hands a bot's turn the browser MCP server over the paired Chrome extension", async () => {
+    const { bridge } = connectedBridge();
+    const { host, minted } = setup("extension", { extensionBridge: bridge });
+    const browser = await host.browserIntegration("scout", undefined, turn);
+    expect(browser?.spec).toEqual({ command: "omb-extension", args: [], env: {} });
+    expect(browser?.integration).toMatchObject({ command: process.execPath, env: { OMB_HARNESS_URL: "http://127.0.0.1:4100" } });
+    expect(minted).toEqual([expect.objectContaining({ botId: "scout", browserSession: browser?.session, kind: "browser", ...turn })]);
+    expect(host.browserSystemPrompt(undefined)).toBe(extensionBrowserPrompt([{ tabId: 5, windowId: 1, title: "Example", url: "https://example.com/", active: true }]));
+    expect(await host.browserReady(undefined)).toBe(true);
+
+    const listed = await host.browserRuntime.agentRpc(browser!.session, browser!.spec, "tools/list", {}) as { tools: Array<{ name: string }> };
+    expect(listed.tools.map((tool) => tool.name)).toEqual(TOOL_LIST.map((tool) => tool.name));
+    const status = await host.browserRuntime.agentRpc(browser!.session, browser!.spec, "tools/call", { name: "agent_browser_status", arguments: {} }) as { content: Array<{ text?: string }>; isError?: boolean };
+    expect(status.isError).toBeUndefined();
+    expect(status.content[0]?.text).toContain("t1: Example — https://example.com/ [front]");
+  });
+
+  it("offers no browser while the Chrome extension is disconnected", async () => {
+    const { host } = setup("extension", { extensionBridge: new ExtensionBridge() });
+    expect(await host.browserIntegration("scout", undefined, turn)).toBeNull();
+    expect(await host.browserReady(undefined)).toBe(false);
+  });
+
+  it("uses a connected extension automatically when no browser engine is configured", async () => {
+    const { bridge } = connectedBridge();
+    const { host } = setup(undefined, { extensionBridge: bridge });
+    const browser = await host.browserIntegration("scout", undefined, turn);
+    expect(browser?.spec).toEqual({ command: "omb-extension", args: [], env: {} });
+    expect(host.browserSystemPrompt(undefined)).toBe(extensionBrowserPrompt([{ tabId: 5, windowId: 1, title: "Example", url: "https://example.com/", active: true }]));
+  });
+
+  it("lets a connected extension take priority over a configured built-in engine and names the granted tab in the prompt", async () => {
+    const { bridge } = connectedBridge();
+    const { host } = setup("chrome", { extensionBridge: bridge });
+    const browser = await host.browserIntegration("scout", undefined, turn);
+    expect(browser?.spec).toEqual({ command: "omb-extension", args: [], env: {} });
+    const prompt = host.browserSystemPrompt(undefined);
+    expect(prompt).toContain("[tab in front] Example — https://example.com/");
+    expect(prompt).toContain("Do not open your own desktop");
   });
 });

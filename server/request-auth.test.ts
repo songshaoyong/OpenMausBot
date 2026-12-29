@@ -582,6 +582,32 @@ describe("resolveRequestAuth", () => {
     expect(resolve({ host: "bots.example.com" }, `/api/bots?ticket=${other}`).auth).toBeNull();
   });
 
+  it("accepts a stream ticket on the Chrome extension link path only, once", () => {
+    const token = pairedToken();
+    const session = sessions.authenticate(token);
+    if (!session) throw new Error("no session");
+    const { ticket } = sessions.issueStreamTicket(session.id);
+    const resolveTicket = (path: string) =>
+      resolveRequestAuth(request({ host: "bots.example.com" }, "GET"), { sessions, cookieName, streamPath: "/api/events", ticketPaths: ["/api/extension/link"], url: new URL(path, "http://x") });
+    expect(resolveTicket(`/api/extension/link?ticket=${ticket}`).auth?.kind).toBe("session");
+    expect(resolveTicket(`/api/extension/link?ticket=${ticket}`).status).toBe(401);
+    const { ticket: another } = sessions.issueStreamTicket(session.id);
+    expect(resolveTicket(`/api/other?ticket=${another}`).auth).toBeNull();
+  });
+
+  it("accepts a browser cookie session's token as bearer only on the extension exchange path", () => {
+    const pairing = sessions.openPairing({ browser: true, scopes: ["admin", "client"] });
+    const paired = sessions.exchange({ code: pairing.credential, label: "Browser", source: "127.0.0.1", browser: true });
+    if (!paired.ok) throw new Error("browser pair failed");
+    const headers = { host: "bots.example.com", authorization: `Bearer ${paired.token}` };
+    expect(resolve(headers, "/api/extension/session", "POST").status).toBe(401);
+    const exchanged = resolveRequestAuth(request(headers, "POST"), {
+      sessions, cookieName, streamPath: "/api/events", cookieOnlyBearerPaths: ["/api/extension/session"],
+      url: new URL("/api/extension/session", "http://x"),
+    });
+    expect(exchanged.auth?.kind).toBe("session");
+  });
+
   it("enforces scope: a client-only session cannot manage pairing or write config", () => {
     const token = pairedToken(["client"]);
     const denied = resolve({ host: "bots.example.com", authorization: `Bearer ${token}` }, "/api/auth/pairing", "POST");
